@@ -42,4 +42,4 @@ magpie plugin login keyruo   # 粘贴 GPT 那把 sk- Key
 - 单账号自用，只用你自己保存的 Key，不轮换、不转售。
 - 上游若再改客户端门禁（403 `client_not_allowed`），先升 `index.mjs` 里的
   `CODEX_UA` 版本号。
-- 上下文/输出上限（256K/32K）是显示用预算，上游不返回真实数值。
+- 上下文/输出上限（1M/32K）是显示用预算，上游不返回真实数值。

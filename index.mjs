@@ -34,7 +34,7 @@ const FALLBACK_MODELS = {
 
 // 显示用能力上限；上游模型列表不返回 context/output 数值，
 // 这里只影响 magpie 给 agent 展示的预算，不影响上游真实限额。
-const DEFAULT_LIMIT = { context: 256_000, output: 32_768 }
+const DEFAULT_LIMIT = { context: 1_000_000, output: 32_768 }
 
 const REASONING_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "none"])
 
