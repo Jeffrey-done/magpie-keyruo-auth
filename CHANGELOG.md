@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.2.3
+- 403 client_not_allowed 兜底：白名单最小请求体重试一次并记录原字段名（WorkBuddy 经网关翻译触发，本地未复现）。
+
 ## 0.2.2
 - 裁剪计数修正：上游把每个 function_call 也算一轮模型回复（实测 100 个 function_call 对即拦），此前只数 assistant 消息，工具密集的长会话仍会撞上限。
 

@@ -840,6 +840,17 @@ export const KeyruoPlugin = async (input, options) => {
               return errorResponse(502, `连不上 keyruo：${err?.message || err}`, "upstream_unreachable")
             }
 
+            if (!res.ok && res.status === 403) {
+              // client_not_allowed 兜底：网关翻译可能带上游不认的字段，
+              // 用白名单最小请求体重试一次，并把原字段名记日志便于定位。
+              const peek = await res.clone().text().catch(() => "")
+              if (/client_not_allowed/.test(peek)) {
+                const keep = ["model", "input", "instructions", "tools", "tool_choice", "reasoning", "text", "max_output_tokens", "temperature", "top_p", "parallel_tool_calls", "include", "store", "stream", "prompt_cache_key"]
+                const minimal = Object.fromEntries(Object.entries(upstreamBody).filter(([k]) => keep.includes(k)))
+                console.error(`[keyruo] 403 client_not_allowed，原请求字段：${Object.keys(upstreamBody).join(",")}；白名单重试`)
+                res = await upstreamFetch(RESPONSES_PATH, { key: token, method: "POST", body: minimal, stream: true, signal: init?.signal, origin: optionOrigin, sessionId })
+              }
+            }
             if (!res.ok) {
               const text = await res.text().catch(() => "")
               const err = errorResponse(res.status, text || `keyruo HTTP ${res.status}`)
