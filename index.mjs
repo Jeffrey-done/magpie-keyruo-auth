@@ -848,6 +848,12 @@ export const KeyruoPlugin = async (input, options) => {
                 const keep = ["model", "input", "instructions", "tools", "tool_choice", "reasoning", "text", "max_output_tokens", "temperature", "top_p", "parallel_tool_calls", "include", "store", "stream", "prompt_cache_key"]
                 const minimal = Object.fromEntries(Object.entries(upstreamBody).filter(([k]) => keep.includes(k)))
                 console.error(`[keyruo] 403 client_not_allowed，原请求字段：${Object.keys(upstreamBody).join(",")}；白名单重试`)
+                try {
+                  const fs = await import("node:fs"); const os = await import("node:os"); const path = await import("node:path")
+                  const tools = Array.isArray(upstreamBody.tools) ? upstreamBody.tools.map((t) => t.name || t.type) : []
+                  const items = Array.isArray(upstreamBody.input) ? upstreamBody.input.map((i) => i.type || i.role) : typeof upstreamBody.input
+                  fs.appendFileSync(path.join(os.tmpdir(), "keyruo-debug.log"), JSON.stringify({ t: new Date().toISOString(), fields: Object.keys(upstreamBody), tools, items, instructionsLen: (upstreamBody.instructions || "").length, reasoning: upstreamBody.reasoning, text: upstreamBody.text, toolChoice: upstreamBody.tool_choice }) + "\n")
+                } catch {}
                 res = await upstreamFetch(RESPONSES_PATH, { key: token, method: "POST", body: minimal, stream: true, signal: init?.signal, origin: optionOrigin, sessionId })
               }
             }
