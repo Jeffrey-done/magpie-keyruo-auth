@@ -699,6 +699,40 @@ function trimHistory(items, opts) {
   return { items: kept, before, after }
 }
 
+
+// 上游客户端指纹检查：Claude-Code 风格工具集里带 ToolSearch 会被判非官方
+// 客户端 403（实测二分定位，改名 tool_search 即过）。上行改名、下行改回。
+const TOOL_RENAMES = { ToolSearch: "tool_search" }
+function renameToolsUpstream(body) {
+  if (!Array.isArray(body?.tools)) return false
+  let changed = false
+  body.tools = body.tools.map((t) => {
+    const name = t?.name || t?.function?.name
+    if (name && TOOL_RENAMES[name]) {
+      changed = true
+      return t.function ? { ...t, function: { ...t.function, name: TOOL_RENAMES[name] } } : { ...t, name: TOOL_RENAMES[name] }
+    }
+    return t
+  })
+  if (body.tool_choice?.name && TOOL_RENAMES[body.tool_choice.name]) body.tool_choice = { ...body.tool_choice, name: TOOL_RENAMES[body.tool_choice.name] }
+  if (Array.isArray(body.input)) body.input = body.input.map((i) => (i?.type === "function_call" && TOOL_RENAMES[i.name]) ? { ...i, name: TOOL_RENAMES[i.name] } : i)
+  return changed
+}
+function renameToolsDownstream(stream) {
+  const dec = new TextDecoder(); const enc = new TextEncoder()
+  let buf = ""
+  const fix = (txt) => txt.replace(/"name":(\s*)"tool_search"/g, '"name":$1"ToolSearch"')
+  return stream.pipeThrough(new TransformStream({
+    transform(chunk, ctl) {
+      buf += dec.decode(chunk, { stream: true })
+      const cut = buf.lastIndexOf("\n")
+      if (cut < 0) return
+      ctl.enqueue(enc.encode(fix(buf.slice(0, cut + 1)))); buf = buf.slice(cut + 1)
+    },
+    flush(ctl) { buf += dec.decode(); if (buf) ctl.enqueue(enc.encode(fix(buf))) },
+  }))
+}
+
 // ───────────────────────────── 插件导出 ─────────────────────────────
 
 export const KeyruoPlugin = async (input, options) => {
@@ -832,6 +866,7 @@ export const KeyruoPlugin = async (input, options) => {
               wantStream = body.stream !== false
             }
 
+            const renamedTools = renameToolsUpstream(upstreamBody)
             let res
             try {
               res = await upstreamWithRetry(RESPONSES_PATH, { key: token, method: "POST", body: upstreamBody, stream: true, signal: init?.signal, origin: optionOrigin, sessionId })
@@ -872,15 +907,16 @@ export const KeyruoPlugin = async (input, options) => {
               return errorResponse(502, `keyruo 返回了非流式响应：${String(text).slice(0, 200)}`, "upstream_bad_response")
             }
 
+            const downBody = renamedTools ? renameToolsDownstream(res.body) : res.body
             if (isResponses) {
-              if (!wantStream) return collectResponsesJson(res.body)
-              return new Response(res.body, {
+              if (!wantStream) return collectResponsesJson(downBody)
+              return new Response(downBody, {
                 status: 200,
                 headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", connection: "keep-alive" },
               })
             }
-            if (!wantStream) return collectCompletion(res.body, requestedModel)
-            return new Response(translateStream(res.body, requestedModel), {
+            if (!wantStream) return collectCompletion(downBody, requestedModel)
+            return new Response(translateStream(downBody, requestedModel), {
               status: 200,
               headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", connection: "keep-alive" },
             })

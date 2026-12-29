@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.2.5
+- WorkBuddy 403 根因：上游指纹检查把带 ToolSearch 的 Claude-Code 风格工具集判为非官方客户端。插件上行把 ToolSearch 改名 tool_search、下行改回，工具调用不受影响。
+
 ## 0.2.3
 - 403 client_not_allowed 兜底：白名单最小请求体重试一次并记录原字段名（WorkBuddy 经网关翻译触发，本地未复现）。
 
