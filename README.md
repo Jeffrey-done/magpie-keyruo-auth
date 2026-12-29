@@ -10,9 +10,11 @@ keyruo（api.keyruo.com）GPT 模型进 magpie 的 provider 插件。
 - `POST /v1/responses` 非流式 → 400 `Upstream request failed`；`stream:true` → 200
 - 普通客户端 → 403 `client_not_allowed`（仅支持最新官方交互式编程客户端）；带 Codex CLI 身份头放行
 
-插件把 magpie 的 OpenAI Chat 请求翻成 Responses 流式请求（Codex 身份头），
-上游 SSE 再翻回 `chat.completion.chunk`，含工具调用、reasoning 摘要与续链
-（`reasoning_details` 加密信封）、usage。
+插件声明原生 Responses 协议（`@ai-sdk/openai`）：magpie 网关把各 agent 的
+API 翻成 Responses 后直达上游，插件只强制流式、补 Codex 身份头与会话粘性
+（prompt cache），工具/web_search/结构化输出/图片不经翻译层。Chat 形状请求
+（OpenCode 直连）走内置翻译层，含工具调用、reasoning 续链信封、cached_tokens。
+额度卡经 `/v1/usage` 显示钱包余额与今日用量。
 
 ## 模型
 

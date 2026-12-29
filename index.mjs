@@ -21,7 +21,7 @@ const PROVIDER_NAME = "keyruo"
 const API_ORIGIN = "https://api.keyruo.com"
 const RESPONSES_PATH = "/v1/responses"
 const MODELS_PATH = "/v1/models"
-const NPM = "@ai-sdk/openai-compatible"
+const NPM = "@ai-sdk/openai" // Responses 原生协议，网关负责把各 agent 的 API 翻成 Responses
 
 // 上游认可的编程客户端身份。版本跟本机 Codex 对齐；被拒时先升这里。
 const CODEX_UA = "codex_cli_rs/0.164.0 (Ubuntu 24.4.0; x86_64) unknown"
@@ -163,7 +163,7 @@ function buildResponsesBody(chat, opts = {}) {
         const item = replayReasoningItem(detail)
         if (item) input.push(item)
       }
-      const parts = contentToParts(msg.content)
+      const parts = contentToParts(msg.content).map((p) => p.type === "input_text" ? { type: "output_text", text: p.text } : p)
       if (parts.length) input.push({ role: "assistant", content: parts })
       for (const call of msg.tool_calls || []) {
         const name = call?.function?.name || call?.name || ""
@@ -207,6 +207,11 @@ function buildResponsesBody(chat, opts = {}) {
   if (typeof chat?.prompt_cache_key === "string" && chat.prompt_cache_key) out.prompt_cache_key = chat.prompt_cache_key
   else if (typeof opts.promptCacheKey === "string" && opts.promptCacheKey) out.prompt_cache_key = opts.promptCacheKey
 
+  const rf = chat?.response_format
+  if (rf?.type === "json_object") out.text = { format: { type: "json_object" } }
+  else if (rf?.type === "json_schema" && rf.json_schema) {
+    out.text = { format: { type: "json_schema", name: rf.json_schema.name || "response", schema: rf.json_schema.schema || {}, ...(rf.json_schema.strict !== undefined ? { strict: rf.json_schema.strict } : {}) } }
+  }
   let effort = chat?.reasoning_effort ?? chat?.reasoning?.effort
   if (typeof effort === "string") effort = effort.trim().toLowerCase()
   if (effort === "off") effort = "none"
@@ -230,7 +235,8 @@ function mapUsage(u) {
   if (!u) return undefined
   const prompt = Number(u.input_tokens ?? u.prompt_tokens ?? 0) || 0
   const completion = Number(u.output_tokens ?? u.completion_tokens ?? 0) || 0
-  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: Number(u.total_tokens ?? prompt + completion) || prompt + completion }
+  const cached = Number(u.input_tokens_details?.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? 0) || 0
+  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: Number(u.total_tokens ?? prompt + completion) || prompt + completion, ...(cached ? { prompt_tokens_details: { cached_tokens: cached } } : {}) }
 }
 
 function translateStream(upstreamBody, model, collect) {
@@ -479,8 +485,8 @@ async function collectCompletion(upstreamBody, model) {
 
 // ───────────────────────────── 上游调用 ─────────────────────────────
 
-async function upstreamFetch(path, { key, method = "POST", body, stream = false, signal, origin = API_ORIGIN }) {
-  const sessionId = globalThis.crypto?.randomUUID?.() || `${Date.now()}`
+async function upstreamFetch(path, { key, method = "POST", body, stream = false, signal, origin = API_ORIGIN, sessionId: givenSession }) {
+  const sessionId = givenSession || globalThis.crypto?.randomUUID?.() || `${Date.now()}`
   const headers = {
     Authorization: `Bearer ${key}`,
     "User-Agent": CODEX_UA,
@@ -534,15 +540,16 @@ function modelEntry(provider, id, meta) {
     capabilities: {
       temperature: true,
       reasoning: true,
-      attachment: false,
+      attachment: true,
       toolcall: true,
-      input: { text: true, image: false, audio: false, video: false, pdf: false },
+      input: { text: true, image: true, audio: false, video: false, pdf: false },
       output: { text: true, image: false, audio: false, video: false, pdf: false },
       interleaved: false,
     },
     release_date: "",
     variants: { low: {}, medium: {}, high: {}, xhigh: {} },
     free: false,
+    searchTool: true,
   }
 }
 
@@ -556,11 +563,74 @@ function configModels() {
         tool_call: true,
         reasoning: true,
         temperature: true,
-        attachment: false,
-        modalities: { input: ["text"], output: ["text"] },
+        attachment: true,
+        modalities: { input: ["text", "image"], output: ["text"] },
       },
     ]),
   )
+}
+
+
+// 上游 429/503/502 在流开始前有限重试（尊重 retry-after，封顶 30 秒，最多 2 次）。
+async function upstreamWithRetry(path, opts) {
+  let res
+  for (let attempt = 0; ; attempt++) {
+    res = await upstreamFetch(path, opts)
+    if (res.ok || ![429, 502, 503].includes(res.status) || attempt >= 2) return res
+    const hint = Number(res.headers.get("retry-after"))
+    const waitMs = Math.min(Number.isFinite(hint) && hint > 0 ? hint * 1000 : 2000 * (attempt + 1), 30_000)
+    await res.body?.cancel().catch(() => {})
+    const cancelled = await new Promise((r) => {
+      const t = setTimeout(() => r(false), waitMs)
+      opts.signal?.addEventListener("abort", () => { clearTimeout(t); r(true) }, { once: true })
+    })
+    if (cancelled) return res
+  }
+}
+
+// 非流式 Responses 请求：上游只接受 stream:true，收完整条 SSE 取终态 response 对象。
+async function collectResponsesJson(upstreamBody) {
+  const dec = new TextDecoder()
+  let buffer = ""
+  let final = null
+  let failure = null
+  const processRaw = (rawEvent) => {
+    for (const line of rawEvent.split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue
+      const data = line.slice(5).trim()
+      if (!data || data === "[DONE]") continue
+      let ev
+      try { ev = JSON.parse(data) } catch { continue }
+      if (ev.type === "response.completed" || ev.type === "response.incomplete") final = ev.response
+      else if (ev.type === "response.failed" || ev.type === "error") failure = ev.response?.error || ev.error || ev.message
+      else if (ev.type === "response.created" && !final) final = ev.response
+    }
+  }
+  const reader = upstreamBody.getReader()
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += dec.decode(value, { stream: true })
+    let sep
+    while ((sep = buffer.search(/\r?\n\r?\n/)) >= 0) {
+      const rawEvent = buffer.slice(0, sep)
+      buffer = buffer.slice(sep + buffer.slice(sep).match(/^\r?\n\r?\n/)[0].length)
+      processRaw(rawEvent)
+    }
+  }
+  if (buffer.trim()) processRaw(buffer)
+  if (failure && !final?.output?.length) {
+    const msg = typeof failure === "string" ? failure : failure.message || JSON.stringify(failure)
+    return errorResponse(502, `keyruo 上游失败：${msg}`, "upstream_error")
+  }
+  if (!final) return errorResponse(502, "keyruo 上游流提前结束且无终态", "upstream_bad_response")
+  return new Response(JSON.stringify(final), { status: 200, headers: { "content-type": "application/json" } })
+}
+
+function signInHeader(status, text) {
+  // 分组权限被收回 / Key 失效：标记账号需重新登录，而不是当普通 403 放过。
+  if ((status === 403 && /GROUP_NOT_ALLOWED|group/i.test(text)) || status === 401) return { "x-magpie-sign-in": "expired" }
+  return {}
 }
 
 // ───────────────────────────── 插件导出 ─────────────────────────────
@@ -572,12 +642,16 @@ export const KeyruoPlugin = async (_input, options) => {
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
-      cfg.provider[PROVIDER] = {
+      cfg.provider[PROVIDER] ??= {
         name: PROVIDER_NAME,
         npm: NPM,
         api: `${optionOrigin}/v1`,
-        models: { ...configModels(), ...(cfg.provider[PROVIDER]?.models ?? {}) },
+        models: configModels(),
       }
+    },
+
+    "chat.headers": async (input, output) => {
+      if (input?.model?.providerID === PROVIDER && input?.sessionID) output.headers["x-keyruo-session"] = input.sessionID
     },
 
     provider: {
@@ -588,6 +662,10 @@ export const KeyruoPlugin = async (_input, options) => {
         const list = live || FALLBACK_MODELS
         const out = {}
         for (const [id, meta] of Object.entries(list)) out[id] = modelEntry(provider, id, meta)
+        if (!live && key) {
+          out[Symbol.for("magpie.fellBack")] = true
+          out[Symbol.for("magpie.fellBackWhy")] = "keyruo 模型列表没拉到，先用内置列表；检查 Key 是否有效。"
+        }
         return out
       },
     },
@@ -601,44 +679,80 @@ export const KeyruoPlugin = async (_input, options) => {
           placeholder: "sk-...",
         },
       ],
-      async usage(auth) {
+      keysUrl: "https://keyruo.com",
+      async usage(getAuth) {
+        const auth = typeof getAuth === "function" ? await getAuth().catch(() => null) : getAuth
         const key = authKey(auth) || optionKey
         if (!key) return { error: "not signed in", windows: [] }
-        return { plan: "keyruo API", windows: [] }
+        try {
+          const res = await upstreamFetch("/v1/usage", { key, method: "GET", origin: optionOrigin, signal: AbortSignal.timeout(10000) })
+          if (!res.ok) return { plan: "keyruo", error: `keyruo usage HTTP ${res.status}`, windows: [] }
+          const j = await res.json()
+          const balance = Number(j.remaining ?? j.balance)
+          const today = j.usage?.today
+          const windows = []
+          if (Number.isFinite(balance)) windows.push({ name: "钱包余额", balance, balanceText: `$${balance.toFixed(2)}`, unit: "USD" })
+          if (today && Number(today.requests) > 0) windows.push({ name: "今日用量", display: `${today.requests} 请求 · $${Number(today.actual_cost || 0).toFixed(2)}`, aside: true })
+          return { plan: j.planName || "keyruo", windows }
+        } catch (err) {
+          return { plan: "keyruo", error: `keyruo usage 读取失败：${err?.message || err}`, windows: [] }
+        }
       },
 
       async loader(getAuth) {
         const initial = await getAuth().catch(() => null)
         const key = authKey(initial) || optionKey
-        const sessionId = globalThis.crypto?.randomUUID?.() || `${Date.now()}`
+        const loaderSession = globalThis.crypto?.randomUUID?.() || `${Date.now()}`
         return {
           baseURL: `${optionOrigin}/v1`,
           apiKey: key,
-          async fetch(_input, init = {}) {
+          async fetch(input, init = {}) {
+            const url = typeof input === "string" ? input : input?.url || ""
+            const pathname = (() => { try { return new URL(url).pathname } catch { return url } })()
             let raw
             try {
               raw = typeof init?.body === "string" ? init.body : init?.body ? new TextDecoder().decode(init.body) : "{}"
             } catch {
               return errorResponse(400, "请求体不是合法 JSON", "bad_request")
             }
-            let chat
-            try { chat = JSON.parse(raw) } catch { return errorResponse(400, "请求体不是合法 JSON", "bad_request") }
+            let body
+            try { body = JSON.parse(raw) } catch { return errorResponse(400, "请求体不是合法 JSON", "bad_request") }
 
             const token = (await authFor(getAuth, key)) || ""
             if (!token) return errorResponse(401, "缺少 keyruo API Key，请在 magpie 里登录 keyruo 后重试", "sign_in_required")
 
-            let built
-            try {
-              built = buildResponsesBody(chat, { available: Object.keys(FALLBACK_MODELS), promptCacheKey: `keyruo-${sessionId}` })
-            } catch (err) {
-              return errorResponse(400, `请求转换失败：${err?.message || err}`, "bad_request")
+            // 会话粘性：chat.headers 给的 magpie 会话 id 优先，保 prompt cache 命中。
+            const hdrs = new Headers(init?.headers || {})
+            const sessionId = hdrs.get("x-keyruo-session") || loaderSession
+
+            const isResponses = pathname.endsWith("/responses")
+            let upstreamBody
+            let requestedModel
+            let wantStream
+            if (isResponses) {
+              // 原生 Responses：网关已翻好，只强制流式 + 续链签名，其余原样透传
+              // （工具、web_search、结构化输出、图片都不经我们的翻译层）。
+              upstreamBody = { ...body, stream: true, store: false }
+              if (!Array.isArray(upstreamBody.include)) upstreamBody.include = ["reasoning.encrypted_content"]
+              if (!upstreamBody.prompt_cache_key) upstreamBody.prompt_cache_key = `keyruo-${sessionId}`
+              requestedModel = body.model
+              wantStream = body.stream !== false
+            } else {
+              // Chat 形状（OpenCode 直连或旧宿主）：走翻译层。
+              let built
+              try {
+                built = buildResponsesBody(body, { available: Object.keys(FALLBACK_MODELS), promptCacheKey: `keyruo-${sessionId}` })
+              } catch (err) {
+                return errorResponse(400, `请求转换失败：${err?.message || err}`, "bad_request")
+              }
+              upstreamBody = built.body
+              requestedModel = built.requestedModel
+              wantStream = body.stream !== false
             }
-            const { body, requestedModel } = built
-            const wantStream = chat?.stream !== false
 
             let res
             try {
-              res = await upstreamFetch(RESPONSES_PATH, { key: token, method: "POST", body, stream: true, signal: init?.signal, origin: optionOrigin })
+              res = await upstreamWithRetry(RESPONSES_PATH, { key: token, method: "POST", body: upstreamBody, stream: true, signal: init?.signal, origin: optionOrigin, sessionId })
             } catch (err) {
               if (init?.signal?.aborted || err?.name === "AbortError") return errorResponse(499, "请求已取消", "aborted")
               return errorResponse(502, `连不上 keyruo：${err?.message || err}`, "upstream_unreachable")
@@ -646,7 +760,9 @@ export const KeyruoPlugin = async (_input, options) => {
 
             if (!res.ok) {
               const text = await res.text().catch(() => "")
-              return errorResponse(res.status, text || `keyruo HTTP ${res.status}`)
+              const err = errorResponse(res.status, text || `keyruo HTTP ${res.status}`)
+              for (const [k, v] of Object.entries(signInHeader(res.status, text))) err.headers.set(k, v)
+              return err
             }
             const ctype = res.headers.get("content-type") || ""
             if (!res.body || ctype.includes("application/json")) {
@@ -657,6 +773,13 @@ export const KeyruoPlugin = async (_input, options) => {
               return errorResponse(502, `keyruo 返回了非流式响应：${String(text).slice(0, 200)}`, "upstream_bad_response")
             }
 
+            if (isResponses) {
+              if (!wantStream) return collectResponsesJson(res.body)
+              return new Response(res.body, {
+                status: 200,
+                headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", connection: "keep-alive" },
+              })
+            }
             if (!wantStream) return collectCompletion(res.body, requestedModel)
             return new Response(translateStream(res.body, requestedModel), {
               status: 200,
