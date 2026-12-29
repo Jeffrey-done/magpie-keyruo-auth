@@ -645,7 +645,8 @@ function trimOptions(options) {
   return o
 }
 
-const isAssistantItem = (it) => it && (it.role === "assistant")
+// 上游按「模型回复」计数：assistant 消息和每个 function_call 都算一轮（实测）。
+const isAssistantItem = (it) => it && (it.role === "assistant" || it.type === "function_call")
 const isDirective = (it) => it && (it.role === "system" || it.role === "developer")
 
 // 通用裁剪：items 为 Responses input 或 Chat messages。

@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.2.2
+- 裁剪计数修正：上游把每个 function_call 也算一轮模型回复（实测 100 个 function_call 对即拦），此前只数 assistant 消息，工具密集的长会话仍会撞上限。
+
 ## 0.2.1
 - 会话轮次自动裁剪（上游单会话 100 次模型回复上限，实测 99 过 100 拦）：95 轮触发、裁至最近 80 轮，保留 system/developer 与第一条 user，工具调用配对完整，旧历史直接省略不造伪摘要，只改发往上游的副本；options `sessionTrim: {enabled, triggerTurns, keepTurns, preserveFirstUser}` 可调，默认开。方案经 gpt-6.3-astra 顾问评审。
 - maxConcurrency 3 → 5（一把 Key 并发上限 5）。

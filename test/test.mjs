@@ -101,3 +101,16 @@ console.log("all tests passed")
   assert.equal(trimHistory(mk(120), trimOptions({ sessionTrim: { enabled: false } })), null)
   console.log("ok trimHistory")
 }
+
+// trimHistory counts function_call as a model turn
+{
+  const { trimHistory, trimOptions } = _internal
+  const items = [{ role: "user", content: "task" }]
+  for (let i = 0; i < 120; i++) items.push({ type: "function_call", call_id: `c${i}`, name: "f", arguments: "{}" }, { type: "function_call_output", call_id: `c${i}`, output: "ok" })
+  items.push({ role: "user", content: "now" })
+  const t = trimHistory(items, trimOptions({}))
+  assert.equal(t.before, 120); assert.equal(t.after, 80)
+  const ids = new Set(t.items.filter((i) => i.type === "function_call").map((i) => i.call_id))
+  assert.ok(t.items.every((i) => i.type !== "function_call_output" || ids.has(i.call_id)))
+  console.log("ok trimHistory function_call counting")
+}
