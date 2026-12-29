@@ -75,3 +75,29 @@ function sseStream(events) {
 }
 
 console.log("all tests passed")
+
+// trimHistory
+{
+  const { trimHistory, trimOptions } = _internal
+  const opts = trimOptions({})
+  const mk = (n) => {
+    const items = [{ role: "system", content: "sys" }, { role: "user", content: "task" }]
+    for (let i = 0; i < n; i++) items.push({ role: "user", content: `u${i}` }, { role: "assistant", content: `a${i}` })
+    items.push({ role: "user", content: "now" })
+    return items
+  }
+  assert.equal(trimHistory(mk(94), opts), null)
+  const t = trimHistory(mk(120), opts)
+  assert.equal(t.before, 120); assert.equal(t.after, 80)
+  assert.equal(t.items[0].role, "system"); assert.equal(t.items[1].content, "task")
+  assert.equal(t.items.at(-1).content, "now")
+  // tool pairing: orphan output at cut gets dropped with its block
+  const items = mk(100)
+  items.splice(10, 0, { type: "function_call", call_id: "c1", name: "f", arguments: "{}" }, { type: "function_call_output", call_id: "c1", output: "x" })
+  const t2 = trimHistory(items, opts)
+  const ids = new Set(t2.items.filter((i) => i.type === "function_call").map((i) => i.call_id))
+  assert.ok(t2.items.every((i) => i.type !== "function_call_output" || ids.has(i.call_id)))
+  assert.equal(trimHistory("nope", opts), null)
+  assert.equal(trimHistory(mk(120), trimOptions({ sessionTrim: { enabled: false } })), null)
+  console.log("ok trimHistory")
+}

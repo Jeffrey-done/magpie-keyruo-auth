@@ -633,9 +633,84 @@ function signInHeader(status, text) {
   return {}
 }
 
+
+// ───────────────── 会话轮次裁剪（上游单会话 100 次模型回复上限）─────────────────
+// 6.3a 顾问方案：95 轮触发、裁至最近 80 轮，保留 system/developer 与第一条
+// user，按工具调用依赖完整性裁剪，旧历史直接省略不造伪摘要，只改发往上游的副本。
+const TRIM_DEFAULTS = { enabled: true, triggerTurns: 95, keepTurns: 80, preserveFirstUser: true }
+
+function trimOptions(options) {
+  const o = { ...TRIM_DEFAULTS, ...(options?.sessionTrim ?? {}) }
+  if (!(o.keepTurns >= 1 && o.keepTurns < o.triggerTurns && o.triggerTurns < 100)) return { ...TRIM_DEFAULTS }
+  return o
+}
+
+const isAssistantItem = (it) => it && (it.role === "assistant")
+const isDirective = (it) => it && (it.role === "system" || it.role === "developer")
+
+// 通用裁剪：items 为 Responses input 或 Chat messages。
+// 返回 { items, before, after } 或 null（未触发/无法安全裁剪时原样）。
+function trimHistory(items, opts) {
+  if (!opts.enabled || !Array.isArray(items)) return null
+  const before = items.filter(isAssistantItem).length
+  if (before < opts.triggerTurns) return null
+
+  const firstUserIdx = opts.preserveFirstUser ? items.findIndex((it) => it?.role === "user") : -1
+  // 从尾部数 keepTurns 个 assistant，找保留窗口起点
+  let seen = 0
+  let cut = 0
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (isAssistantItem(items[i])) {
+      seen++
+      if (seen === opts.keepTurns) { cut = i; break }
+    }
+  }
+  // 安全切点：窗口内若有 function_call_output/tool，其 call 必须也在窗口内；
+  // 否则把切点后移到该孤立结果之后（宁可少保留）。
+  const callIdsIn = (from) => {
+    const ids = new Set()
+    for (let i = from; i < items.length; i++) {
+      const it = items[i]
+      if (it?.type === "function_call" && it.call_id) ids.add(it.call_id)
+      if (Array.isArray(it?.tool_calls)) for (const tc of it.tool_calls) if (tc.id) ids.add(tc.id)
+    }
+    return ids
+  }
+  for (;;) {
+    const ids = callIdsIn(cut)
+    let orphanAt = -1
+    for (let i = cut; i < items.length; i++) {
+      const it = items[i]
+      const need = it?.type === "function_call_output" ? it.call_id : it?.role === "tool" ? it.tool_call_id : null
+      if (need && !ids.has(need)) { orphanAt = i; break }
+    }
+    if (orphanAt < 0) break
+    cut = orphanAt + 1
+    if (cut >= items.length) return null
+  }
+  // 切点落在 reasoning/function_call 等非 user 项上时，向后挪到最近的 user
+  // 或 assistant 消息边界，避免孤立 reasoning 开头（保留窗口内的 reasoning 随链保留）。
+  while (cut < items.length && items[cut]?.type === "reasoning") cut++
+
+  const kept = items.filter((it, i) => i >= cut || isDirective(it) || i === firstUserIdx)
+  const after = kept.filter(isAssistantItem).length
+  if (after >= 100) return null // 无法安全降到上限以下，不构造坏请求
+  return { items: kept, before, after }
+}
+
 // ───────────────────────────── 插件导出 ─────────────────────────────
 
-export const KeyruoPlugin = async (_input, options) => {
+export const KeyruoPlugin = async (input, options) => {
+  const trim = trimOptions(options)
+  const trimNotified = new Set()
+  const notifyTrim = (sessionId, info) => {
+    const key = sessionId || "default"
+    if (trimNotified.has(key)) return
+    trimNotified.add(key)
+    const msg = `keyruo 会话接近上游 100 轮限制，已自动裁剪发送历史（${info.before} → ${info.after} 轮），本地会话记录未删除。`
+    try { input?.client?.tui?.showToast?.({ body: { title: "keyruo", message: msg, variant: "info" } }) } catch {}
+    console.error(`[keyruo] ${msg}`)
+  }
   const optionKey = typeof options?.apiKey === "string" ? options.apiKey : ""
   const optionOrigin = typeof options?.origin === "string" && /^https:\/\//.test(options.origin) ? options.origin.replace(/\/+$/, "") : API_ORIGIN
 
@@ -733,15 +808,21 @@ export const KeyruoPlugin = async (_input, options) => {
               // 原生 Responses：网关已翻好，只强制流式 + 续链签名，其余原样透传
               // （工具、web_search、结构化输出、图片都不经我们的翻译层）。
               upstreamBody = { ...body, stream: true, store: false }
+              if (!body.previous_response_id && !body.conversation) {
+                const t = trimHistory(upstreamBody.input, trim)
+                if (t) { upstreamBody.input = t.items; notifyTrim(sessionId, t) }
+              }
               if (!Array.isArray(upstreamBody.include)) upstreamBody.include = ["reasoning.encrypted_content"]
               if (!upstreamBody.prompt_cache_key) upstreamBody.prompt_cache_key = `keyruo-${sessionId}`
               requestedModel = body.model
               wantStream = body.stream !== false
             } else {
               // Chat 形状（OpenCode 直连或旧宿主）：走翻译层。
+              const t = trimHistory(body.messages, trim)
+              if (t) notifyTrim(sessionId, t)
               let built
               try {
-                built = buildResponsesBody(body, { available: Object.keys(FALLBACK_MODELS), promptCacheKey: `keyruo-${sessionId}` })
+                built = buildResponsesBody(t ? { ...body, messages: t.items } : body, { available: Object.keys(FALLBACK_MODELS), promptCacheKey: `keyruo-${sessionId}` })
               } catch (err) {
                 return errorResponse(400, `请求转换失败：${err?.message || err}`, "bad_request")
               }
@@ -794,4 +875,4 @@ export const KeyruoPlugin = async (_input, options) => {
 
 export default KeyruoPlugin
 
-export const _internal = { buildResponsesBody, translateStream, collectCompletion, fetchLiveModels, contentToParts, mapToolChoice, FALLBACK_MODELS, CODEX_UA }
+export const _internal = { buildResponsesBody, translateStream, collectCompletion, fetchLiveModels, contentToParts, mapToolChoice, trimHistory, trimOptions, FALLBACK_MODELS, CODEX_UA }

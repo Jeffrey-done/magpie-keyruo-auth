@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+- 会话轮次自动裁剪（上游单会话 100 次模型回复上限，实测 99 过 100 拦）：95 轮触发、裁至最近 80 轮，保留 system/developer 与第一条 user，工具调用配对完整，旧历史直接省略不造伪摘要，只改发往上游的副本；options `sessionTrim: {enabled, triggerTurns, keepTurns, preserveFirstUser}` 可调，默认开。方案经 gpt-6.3-astra 顾问评审。
+- maxConcurrency 3 → 5（一把 Key 并发上限 5）。
+
 ## 0.2.0
 - 原生 Responses 协议（`@ai-sdk/openai`）：网关把各 agent 的 API 翻成 Responses 后直达上游，工具/web_search/结构化输出/图片不再经插件翻译层；Chat 形状请求仍走翻译层兼容 OpenCode 直连。
 - 非流式 Responses 请求由插件强制流式上游并收拢终态 JSON。

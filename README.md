@@ -45,3 +45,9 @@ magpie plugin login keyruo   # 粘贴 GPT 那把 sk- Key
 - 上游若再改客户端门禁（403 `client_not_allowed`），先升 `index.mjs` 里的
   `CODEX_UA` 版本号。
 - 上下文/输出上限（1M/32K）是显示用预算，上游不返回真实数值。
+
+## 会话轮次上限
+
+上游单会话最多 100 次模型回复。插件默认在 95 轮时自动裁剪发送历史至最近
+80 轮（保留系统指令与第一条任务、工具配对完整），本地会话记录不动。
+可在插件 options 里关：`{"sessionTrim": {"enabled": false}}`。
