@@ -767,7 +767,7 @@ export const KeyruoPlugin = async (input, options) => {
     provider: {
       id: PROVIDER,
       async models(provider, { auth, signal } = {}) {
-        const key = authKey(auth) || optionKey
+        const key = optionKey || authKey(auth)
         const live = await fetchLiveModels(key, signal, optionOrigin)
         const list = live || FALLBACK_MODELS
         const out = {}
@@ -792,7 +792,7 @@ export const KeyruoPlugin = async (input, options) => {
       keysUrl: "https://keyruo.com",
       async usage(getAuth) {
         const auth = typeof getAuth === "function" ? await getAuth().catch(() => null) : getAuth
-        const key = authKey(auth) || optionKey
+        const key = optionKey || authKey(auth)
         if (!key) return { error: "not signed in", windows: [] }
         try {
           const res = await upstreamFetch("/v1/usage", { key, method: "GET", origin: optionOrigin, signal: AbortSignal.timeout(10000) })
@@ -811,7 +811,7 @@ export const KeyruoPlugin = async (input, options) => {
 
       async loader(getAuth) {
         const initial = await getAuth().catch(() => null)
-        const key = authKey(initial) || optionKey
+        const key = optionKey || authKey(initial)
         const loaderSession = globalThis.crypto?.randomUUID?.() || `${Date.now()}`
         return {
           baseURL: `${optionOrigin}/v1`,

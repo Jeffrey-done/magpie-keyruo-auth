@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.2.6
+- options.apiKey 优先于已存登录（换 Key 时不用先登出）。
+
 ## 0.2.5
 - WorkBuddy 403 根因：上游指纹检查把带 ToolSearch 的 Claude-Code 风格工具集判为非官方客户端。插件上行把 ToolSearch 改名 tool_search、下行改回，工具调用不受影响。
 
