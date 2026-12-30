@@ -828,7 +828,7 @@ export const KeyruoPlugin = async (input, options) => {
             let body
             try { body = JSON.parse(raw) } catch { return errorResponse(400, "请求体不是合法 JSON", "bad_request") }
 
-            const token = (await authFor(getAuth, key)) || ""
+            const token = optionKey || (await authFor(getAuth, key)) || ""
             if (!token) return errorResponse(401, "缺少 keyruo API Key，请在 magpie 里登录 keyruo 后重试", "sign_in_required")
 
             // 会话粘性：chat.headers 给的 magpie 会话 id 优先，保 prompt cache 命中。
