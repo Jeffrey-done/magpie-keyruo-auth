@@ -1,5 +1,5 @@
 import assert from "node:assert"
-import { _internal } from "../index.mjs"
+import plugin, { _internal } from "../index.mjs"
 
 const { buildResponsesBody, translateStream, collectCompletion } = _internal
 
@@ -74,8 +74,6 @@ function sseStream(events) {
   console.log("ok translateStream")
 }
 
-console.log("all tests passed")
-
 // trimHistory
 {
   const { trimHistory, trimOptions } = _internal
@@ -88,7 +86,7 @@ console.log("all tests passed")
   }
   assert.equal(trimHistory(mk(94), opts), null)
   const t = trimHistory(mk(120), opts)
-  assert.equal(t.before, 120); assert.equal(t.after, 80)
+  assert.equal(t.before, 120); assert.equal(t.after, 90)
   assert.equal(t.items[0].role, "system"); assert.equal(t.items[1].content, "task")
   assert.equal(t.items.at(-1).content, "now")
   // tool pairing: orphan output at cut gets dropped with its block
@@ -109,8 +107,82 @@ console.log("all tests passed")
   for (let i = 0; i < 120; i++) items.push({ type: "function_call", call_id: `c${i}`, name: "f", arguments: "{}" }, { type: "function_call_output", call_id: `c${i}`, output: "ok" })
   items.push({ role: "user", content: "now" })
   const t = trimHistory(items, trimOptions({}))
-  assert.equal(t.before, 120); assert.equal(t.after, 80)
+  assert.equal(t.before, 120); assert.equal(t.after, 90)
   const ids = new Set(t.items.filter((i) => i.type === "function_call").map((i) => i.call_id))
   assert.ok(t.items.every((i) => i.type !== "function_call_output" || ids.has(i.call_id)))
   console.log("ok trimHistory function_call counting")
 }
+
+// Long tool histories should grow by appending within a batch, even after a restart.
+{
+  const { trimHistory, trimOptions } = _internal
+  const first = { role: "user", content: "task" }
+  const summary = { type: "compaction", encrypted_content: "synthetic" }
+  const latest = { role: "user", content: "latest instruction" }
+  const followUp = { role: "user", content: "continue" }
+  const items = [first, summary, latest]
+  let previous = []
+  for (let n = 1; n <= 250; n++) {
+    const call_id = "c" + n
+    items.push({ type: "custom_tool_call", call_id, name: "sample", input: "test" },
+      { type: "custom_tool_call_output", call_id, output: "ok" })
+    if (n === 98) items.push(followUp)
+    const t = trimHistory(items, trimOptions({}))
+    if (n < 95) { assert.equal(t, null); continue }
+    const dropped = 15 * Math.floor((n - 80) / 15)
+    assert.equal(t.after, n - dropped)
+    assert.equal(t.items[3].call_id, "c" + (dropped + 1))
+    assert.deepStrictEqual(t.items.slice(0, 3), [first, summary, dropped >= 98 ? followUp : latest])
+    if ((n - 95) % 15 !== 0) assert.deepStrictEqual(t.items.slice(0, previous.length), previous)
+    previous = t.items
+  }
+  const opts = trimOptions({ sessionTrim: { triggerTurns: 6, keepTurns: 3, preserveFirstUser: false } })
+  const reasoning = { type: "reasoning" }
+  const calls = ["a", "b"].map((call_id) => ({ type: "custom_tool_call", call_id }))
+  const results = ["b", "a"].map((call_id) => ({ type: "custom_tool_call_output", call_id }))
+  const tail = [reasoning, { type: "web_search_call" }, { role: "assistant", content: "ok" }]
+  const parallel = [first, ...items.slice(3, 7), ...calls, ...results, ...tail]
+  assert.deepStrictEqual(trimHistory(parallel, opts).items, tail)
+  assert.equal(trimHistory([...parallel, { type: "custom_tool_call_output", call_id: "missing" }], opts), null)
+  assert.equal(trimHistory(items, trimOptions({ sessionTrim: { enabled: false, keepTurns: 0 } })), null)
+  console.log("ok stable history prefixes and parallel tool boundaries")
+}
+
+// Chat counts parallel calls after conversion. Linked Responses keep the original input.
+{
+  const host = await plugin({}, { apiKey: "test", origin: "https://test.invalid" })
+  const client = await host.auth.loader(async () => null)
+  const original = globalThis.fetch
+  let sent
+  try {
+    globalThis.fetch = async (url, init) => {
+      sent = JSON.parse(init.body)
+      return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
+    }
+    async function send(path, body) {
+      const res = await client.fetch(client.baseURL + path, {
+        body: JSON.stringify({ model: "gpt-6.3-astra", stream: true, ...body }),
+      })
+      assert.equal(res.status, 200)
+      await res.text()
+    }
+    const messages = [{ role: "user", content: "task" }]
+    for (let i = 0; i < 48; i++) {
+      const calls = [0, 1].map((j) => ({ id: "c" + i + "_" + j, type: "function", function: { name: "f", arguments: "{}" } }))
+      messages.push({ role: "assistant", content: "", tool_calls: calls },
+        ...calls.map((c) => ({ role: "tool", tool_call_id: c.id, content: "ok" })))
+    }
+    await send("/chat/completions", { messages })
+    assert.equal(sent.input.length, 161)
+    assert.equal(sent.input[1].call_id, "c8_0")
+    const input = Array.from({ length: 95 }, (_, i) => ({ role: "assistant", content: String(i) }))
+    for (const link of [{ previous_response_id: "r" }, { conversation: "v" }]) {
+      await send("/responses", { input, ...link })
+      assert.deepStrictEqual(sent.input, input)
+    }
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+console.log("all tests passed")
